@@ -5,3 +5,7 @@ from . import test_odoo_to_caldav
 from . import test_integration
 from . import test_sync_edge_cases
 from . import test_scheduling_scenarios
+from . import test_transp_show_as
+from . import test_rrule_until
+from . import test_poll_robustness
+from . import test_poll_read_only

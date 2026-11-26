@@ -15,6 +15,7 @@ from pytz import timezone, utc
 
 from odoo import api, fields, models
 
+from odoo.addons.base_caldav.tools import busy
 from odoo.addons.calendar.models.calendar_recurrence import MAX_RECURRENT_EVENT
 
 _logger = logging.getLogger(__name__)
@@ -161,7 +162,9 @@ class CalendarEvent(models.Model):
         slot = tz.localize(datetime.combine(local_date, local_time))
         return slot.astimezone(utc).replace(tzinfo=None)
 
-    @api.depends("name", "description", "partner_ids", "location", "videocall_location")
+    @api.depends(
+        "name", "description", "partner_ids", "location", "videocall_location", "show_as"
+    )
     def _compute_differs_from_base_event(self):
         base_events = self.filtered("is_base_event")
         non_base_events = self - base_events
@@ -173,6 +176,7 @@ class CalendarEvent(models.Model):
             "partner_ids",
             "location",
             "videocall_location",
+            "show_as",
         ]
         for event in non_base_events:
             base_event = event.recurrence_id.base_event_id
@@ -227,11 +231,22 @@ class CalendarEvent(models.Model):
             events._to_sync()._sync_create_to_caldav()
         return events
 
+    def _is_import_from_server(self) -> bool:
+        """Whether we are applying the CalDAV server's state to Odoo (poll).
+
+        Odoo's own machinery may then archive, detach or rewrite events (e.g.
+        when the server changed a recurrence rule). None of that may reach the
+        server: it already holds the truth, and pushing it back used to delete
+        whole series there (and, on the next poll, in Odoo too).
+        """
+        return bool(self.env.context.get("caldav_from_server"))
+
     def _sync_create_to_caldav(self):
+        if self._is_import_from_server():
+            return
         for event in self:
             for user in event.caldav_user_ids:
-                client = user._get_caldav_client()
-                calendar = client.calendar(url=user.caldav_calendar_url)
+                calendar = user._get_caldav_calendar()
                 try:
                     caldav_events = event._create_in_icalendar(calendar)
                     for caldav_event in caldav_events:
@@ -286,15 +301,16 @@ class CalendarEvent(models.Model):
         return res
 
     def _sync_write_to_caldav(self):
+        if self._is_import_from_server():
+            return
         ical_event_data = self._create_event_data()
         for user in self.caldav_user_ids:
-            client = user._get_caldav_client()
-            calendar = client.calendar(url=user.caldav_calendar_url)
+            calendar = user._get_caldav_calendar()
 
             base_event = self._get_caldav_base_event_by_uid(calendar, self.caldav_uid)
             if not base_event:
                 _logger.debug(f"Failed to find base event for {self} on CalDAV server.")
-                return
+                continue
             if self.recurrence_id:
                 tz = timezone(self.event_tz or self.env.user.tz or "UTC")
                 start = utc.localize(self.start).astimezone(tz)
@@ -315,7 +331,7 @@ class CalendarEvent(models.Model):
                         _logger.debug(
                             f"Failed to find base event for {self} on CalDAV server."
                         )
-                        return
+                        continue
                     index = self._get_subcomponent_index_for_recurrence(base_event)
                     if index:
                         ical_event = base_event.icalendar_instance.subcomponents[index]
@@ -379,11 +395,12 @@ class CalendarEvent(models.Model):
                 return index
 
     def _sync_unlink_to_caldav(self):
+        if self._is_import_from_server():
+            return
         delete_all = self.env.context.get("caldav_delete_all", False)
         if self.caldav_uid:
             for user in self.caldav_user_ids:
-                client = user._get_caldav_client()
-                calendar = client.calendar(url=user.caldav_calendar_url)
+                calendar = user._get_caldav_calendar()
                 try:
                     caldav_event = calendar.event_by_uid(self.caldav_uid)
                     if not delete_all and self.recurrence_id and not self.is_base_event:
@@ -520,6 +537,7 @@ class CalendarEvent(models.Model):
             event_data["location"] = vText(self.location)
         if self.videocall_location:
             event_data["conference"] = self.videocall_location
+        event_data["transp"] = vText(busy.show_as_to_transp(self.show_as))
         event_data["sequence"] = 0
 
     def _add_event_dates(self, event_data: dict) -> None:
@@ -617,8 +635,13 @@ class CalendarEvent(models.Model):
         synchronize them with their Odoo calendar."""
         all_users = self.env["res.users"].search([("is_caldav_enabled", "=", True)])
         for user in all_users:
-            self.with_context(dont_notify=True)._poll_user_caldav_server(user)
-            # self._poll_user_caldav_server(user)
+            try:
+                # One calendar that cannot be read must not stop the others. The
+                # savepoint drops what was half done for this user.
+                with self.env.cr.savepoint():
+                    self.with_context(dont_notify=True)._poll_user_caldav_server(user)
+            except Exception:
+                _logger.exception("Failed to poll the CalDAV server for %s", user.name)
 
     @api.model
     def _poll_user_caldav_server(self, user) -> None:
@@ -628,7 +651,10 @@ class CalendarEvent(models.Model):
         :param user: The res.user record for whom to synchronize events.
         """
         _logger.info(f"Polling CalDAV server for user {user.name}")
-        calendar = user._get_caldav_client().calendar(url=user.caldav_calendar_url)
+        # Everything below applies the server's state to Odoo: nothing may be
+        # written to or deleted from the server (see _is_import_from_server).
+        self = self.with_context(caldav_from_server=True)
+        calendar = user._get_caldav_calendar()
         events = calendar.events()
         synced_events = self.env["calendar.event"]
         for caldav_event in events:
@@ -681,6 +707,7 @@ class CalendarEvent(models.Model):
         :param user: The res.user record for whom to synchronize the event.
         :return: The calendar.event records that were synchronized.
         """
+        self = self.with_context(caldav_from_server=True)
         synced_events = self.env["calendar.event"]
         event_components = [
             component for component in ical_event.walk() if component.name == "VEVENT"
@@ -702,7 +729,9 @@ class CalendarEvent(models.Model):
             values = self._get_values_from_ical_component(
                 component, user, for_creation=not existing_instance
             )
-            recurrency_vals = self._get_recurrency_values_from_ical_event(component)
+            recurrency_vals = (
+                existing_instance or self
+            )._get_recurrency_values_from_ical_event(component)
             if not existing_instance:
                 # If the event is in the past, we just ignore it.
                 stop = values.get("stop")
@@ -721,7 +750,7 @@ class CalendarEvent(models.Model):
                     caldav_no_sync=True, caldav_keep_ids=True
                 ).create(values | recurrency_vals)
                 self.env["calendar.event"].flush_model()
-                if new_event.recurrency:
+                if new_event.recurrence_id:
                     synced_events |= new_event.recurrence_id.calendar_event_ids
                 else:
                     synced_events |= new_event
@@ -738,7 +767,9 @@ class CalendarEvent(models.Model):
                         caldav_keep_ids=True,
                     ).write(changed_vals)
 
-            if existing_instance.recurrency and existing_instance.is_base_event:
+            # recurrence_id, not recurrency (see _get_existing_instance): an
+            # event left with recurrency but no series must count as seen.
+            if existing_instance.recurrence_id and existing_instance.is_base_event:
                 synced_events |= existing_instance.recurrence_id.calendar_event_ids
             else:
                 synced_events |= existing_instance
@@ -783,37 +814,43 @@ class CalendarEvent(models.Model):
         return last + duration
 
     @api.model
-    def _get_existing_instance(self, uid, recurrence_id: datetime | None):
+    def _get_existing_instance(self, uid, recurrence_id: date | None):
         """Find the Odoo calendar.event record matching uid and,
-        if set, recurrence_id.
+        if set, recurrence_id (a date in an all-day series).
         """
         if recurrence_id:
-            recurrence_id = recurrence_id.astimezone(utc).replace(tzinfo=None)
-            instance = self.env["calendar.event"].search(
-                [
-                    ("caldav_uid", "=", uid),
-                    ("caldav_recurrence_id", "=", recurrence_id),
+            if isinstance(recurrence_id, datetime):
+                recurrence_id = recurrence_id.astimezone(utc).replace(tzinfo=None)
+                slot_domain = [("caldav_recurrence_id", "=", recurrence_id)]
+            else:
+                # An all-day occurrence has a time of day in Odoo, not on the server.
+                day = datetime.combine(recurrence_id, datetime.min.time())
+                slot_domain = [
+                    ("caldav_recurrence_id", ">=", day),
+                    ("caldav_recurrence_id", "<", day + timedelta(days=1)),
                 ]
+            instance = self.env["calendar.event"].search(
+                [("caldav_uid", "=", uid), *slot_domain]
             )
         else:
-            instance = self.env["calendar.event"].search(
+            # The series comes first: an occurrence detached from it keeps the
+            # UID, and must not be taken for the series.
+            series_base = (
+                self.env["calendar.recurrence"]
+                .search([("base_event_id.caldav_uid", "=", uid)], limit=1)
+                .base_event_id
+            )
+            if series_base:
+                return series_base
+            # recurrence_id, not recurrency: Odoo leaves recurrency set on the
+            # event that remains when a series is turned into a single event.
+            # Missed here, it was deleted as an orphan.
+            return self.env["calendar.event"].search(
                 [
                     ("caldav_uid", "=", uid),
-                    ("recurrency", "=", False),
+                    ("recurrence_id", "=", False),
                 ]
             )
-            if instance:
-                return instance
-            else:
-                return (
-                    self.env["calendar.recurrence"]
-                    .search(
-                        [
-                            ("base_event_id.caldav_uid", "=", uid),
-                        ]
-                    )
-                    .base_event_id
-                )
 
         if len(instance) == 1:
             return instance
@@ -859,9 +896,11 @@ class CalendarEvent(models.Model):
 
         if not rrule or not isinstance(rrule, vRecur):
             return {}
-        until = rrule.get("until")
-        if until and isinstance(until, list):
-            until = until[0].astimezone(utc)
+        last_slot = self._get_rrule_last_slot(rrule, component.get("dtstart").dt)
+        if last_slot:
+            # dateutil refuses an UNTIL that does not match the type of DTSTART.
+            rrule = vRecur(rrule)
+            rrule["UNTIL"] = [last_slot]
         rrule_str = rrule.to_ical() and rrule.to_ical().decode("utf-8")
         if rrule_str:
             dtstart = component.get(
@@ -893,12 +932,51 @@ class CalendarEvent(models.Model):
             vals.update(end_type="count")
             if not vals.get("count"):
                 vals.update(count=MAX_RECURRENT_EVENT)
-        until = vals.get("until")
-        if until and (isinstance(until, vDatetime) or isinstance(until, vDate)):
-            until_day = until.dt if isinstance(until, vDatetime) else until.dt
-            vals.update(until=until_day)
+        if last_slot:
+            # The field is a date. A datetime here never compares equal to it, so
+            # every poll would take the rule for a changed one and rewrite the
+            # series. Odoo keeps a count of its own on a series ending on a date.
+            vals.update(until=self._get_until_day(last_slot))
             vals.pop("count", None)
         return vals
+
+    def _get_rrule_last_slot(self, rrule: vRecur, dtstart: date) -> date | None:
+        """The last slot a rule ending with UNTIL can hold: the latest day allowed
+        by UNTIL, at the time of day of DTSTART.
+
+        RFC 5545 wants UNTIL to have the type of DTSTART, but a date-only UNTIL
+        on a timed series, or the reverse, is common. A date covers the whole
+        day, on the clock of DTSTART.
+
+        :param dtstart: The DTSTART of the series, a date for an all-day one.
+        :return: A date for an all-day series, an aware UTC datetime for a timed
+            one, or None if the rule has no UNTIL."""
+        until = rrule.get("until")
+        until = until[0] if isinstance(until, list) else until
+        if not until:
+            return None
+        if not isinstance(dtstart, datetime):
+            return until.date() if isinstance(until, datetime) else until
+        tz = dtstart.tzinfo or utc
+        if isinstance(until, datetime):
+            # A floating UNTIL is on the clock of DTSTART.
+            local = until.astimezone(tz) if until.tzinfo else until
+            day = local.date()
+            if local.time() < dtstart.time():
+                day -= timedelta(days=1)
+        else:
+            day = until
+        slot = datetime.combine(day, dtstart.time())
+        slot = tz.localize(slot) if hasattr(tz, "localize") else slot.replace(tzinfo=tz)
+        return slot.astimezone(utc)
+
+    def _get_until_day(self, last_slot: date) -> date:
+        """The date to store in "until" for that last slot. Odoo expands a series
+        on the time zone of its recurrence, which is not always the one of
+        DTSTART: the slot's date is the one on that clock."""
+        if not isinstance(last_slot, datetime):
+            return last_slot
+        return last_slot.astimezone(self.recurrence_id[:1]._get_timezone()).date()
 
     def _get_recurrence_changes(self, recurrency_vals: dict) -> dict:
         """Compare a set of recurrency values with those already present on
@@ -1026,6 +1104,7 @@ class CalendarEvent(models.Model):
             "location": self._extract_component_text(component, "location"),
             "videocall_location": self._extract_component_text(component, "conference"),
             "caldav_uid": str(component.get("uid")),
+            "show_as": "busy" if busy.is_busy(component) else "free",
             "partner_ids": [(6, 0, attendee_ids.ids)],
         }
 
